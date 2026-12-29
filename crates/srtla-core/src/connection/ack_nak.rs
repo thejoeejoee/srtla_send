@@ -327,6 +327,7 @@ impl SrtlaConnection {
         self.highest_acked_seq = NO_ACK_YET;
         self.packet_log.clear();
         self.probe_log.clear();
+        self.redundant_seqs.clear();
         self.pending_naks.clear();
         self.in_flight_packets = 0;
     }
@@ -555,6 +556,28 @@ mod tests {
 
         assert_eq!(control.highest_acked_seq, 20);
         assert!(control.packet_log.contains_key(&0x4000_0100));
+    }
+
+    #[tokio::test]
+    async fn acked_redundant_copies_prove_the_link_but_dont_count_as_delivered() {
+        let mut conn = create_test_connection().await;
+        let t0 = 1_000_000;
+        let mut pkt = [0u8; 100];
+        for seq in 1..=40u32 {
+            pkt[..4].copy_from_slice(&seq.to_be_bytes());
+            assert!(
+                conn.queue_redundant_packet(&pkt, seq, crate::utils::now_ms())
+                    .is_some()
+            );
+        }
+        // only copies are acknowledged, over a second: proof, but no delivered rate
+        for i in 0..4u64 {
+            let seqs: Vec<u32> = (1 + i as u32 * 10..=10 + i as u32 * 10).collect();
+            conn.note_srtla_ack_arrival(&seqs, t0 + 300 * (i + 1));
+        }
+        assert_eq!(conn.delivery.pps(), 0.0);
+        assert_eq!(conn.last_ack_or_rtt_sample_ms, t0 + 1200);
+        assert!(conn.redundant_seqs.is_empty());
     }
 
     #[tokio::test]
