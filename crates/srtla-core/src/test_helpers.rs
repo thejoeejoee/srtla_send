@@ -65,6 +65,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         unacked_pulls: 0,
         data_packets_queued_total: 0,
         redundant_packets_total: 0,
+        redundant_seqs: Default::default(),
         srtla_ack_entries_total: 0,
         delivery: Default::default(),
         last_srtla_ack_ms: 0,

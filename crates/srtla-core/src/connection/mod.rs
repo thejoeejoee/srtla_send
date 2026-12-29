@@ -17,7 +17,7 @@ use delivery::{Delivery, ON_PATH_MAX};
 pub use incoming::SrtlaIncoming;
 pub use reconnection::ReconnectionState;
 pub use rtt::RttTracker;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use srtla_protocol::*;
 pub use stall_gate::{delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next};
@@ -477,6 +477,9 @@ pub struct SrtlaConnection {
     /// Copies of data packets queued on this link for redundancy
     /// (see [`crate::config_snapshot::Redundancy`]).
     pub(crate) redundant_packets_total: u64,
+    /// Sequences of the redundant copies on this link not acknowledged yet: their SRTLA ACK proves
+    /// the path, but doesn't count into the delivered rate (see [`Delivery::on_ack_counted`]).
+    pub(crate) redundant_seqs: FxHashSet<u32>,
     /// Sequence entries in SRTLA ACKs that arrived on this link while it was
     /// registered. The receiver lists a sequence in an SRTLA ACK only on the
     /// link the packet arrived on, so these are arrival reports for this
@@ -613,6 +616,7 @@ impl SrtlaConnection {
             unacked_pulls: 0,
             data_packets_queued_total: 0,
             redundant_packets_total: 0,
+            redundant_seqs: FxHashSet::default(),
             srtla_ack_entries_total: 0,
             delivery: Delivery::default(),
             last_srtla_ack_ms: 0,
@@ -841,6 +845,7 @@ impl SrtlaConnection {
             // rather than grow without bound.
             if self.probe_log.len() >= PROBE_LOG_SOFT_CAP {
                 self.probe_log.clear();
+                self.redundant_seqs.clear();
             }
         }
         self.probe_log
@@ -897,6 +902,11 @@ impl SrtlaConnection {
         let mut copy: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
         SrtData::set_retransmit(&mut copy);
         self.redundant_packets_total = self.redundant_packets_total.saturating_add(1);
+        // bounded like the probe log: a copy that is never acknowledged mustn't stay forever
+        if self.redundant_seqs.len() >= 4 * crate::config_snapshot::PROBE_LOG_SOFT_CAP {
+            self.redundant_seqs.clear();
+        }
+        self.redundant_seqs.insert(seq);
         Some(self.queue_probe_packet(&copy, seq, send_time_ms))
     }
 
@@ -1310,7 +1320,15 @@ impl SrtlaConnection {
             .srtla_ack_entries_total
             .saturating_add(seqs.len() as u64);
         self.last_srtla_ack_ms = now_ms;
-        self.delivery.on_ack(seqs, now_ms);
+        let copies = if self.redundant_seqs.is_empty() {
+            0
+        } else {
+            seqs.iter()
+                .filter(|s| self.redundant_seqs.remove(s))
+                .count()
+        };
+        self.delivery
+            .on_ack_counted(seqs, seqs.len() - copies, now_ms);
         self.note_delivery_proof(now_ms);
     }
 
@@ -1393,6 +1411,7 @@ impl SrtlaConnection {
         }
         self.packet_log.clear();
         self.probe_log.clear();
+        self.redundant_seqs.clear();
         self.pending_naks.clear();
         self.delivery = Delivery::default();
         self.in_flight_packets = 0;
@@ -1421,6 +1440,7 @@ impl SrtlaConnection {
         self.in_flight_packets = 0;
         self.packet_log.clear();
         self.probe_log.clear();
+        self.redundant_seqs.clear();
         self.pending_naks.clear();
         self.delivery = Delivery::default();
         self.highest_acked_seq = NO_ACK_YET;

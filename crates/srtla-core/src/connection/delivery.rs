@@ -37,7 +37,16 @@ impl Delivery {
     /// A path delivers in order, so everything sent before the newest of them has
     /// arrived too or is lost. A rate sample always ends on an ACK, so it does not
     /// matter how many packets the receiver puts in one ACK.
+    #[cfg(test)]
     pub fn on_ack(&mut self, seqs: &[u32], now_ms: u64) {
+        self.on_ack_counted(seqs, seqs.len(), now_ms);
+    }
+
+    /// As [`Self::on_ack`], but only `counted` of `seqs` go into the rate sample: redundant
+    /// copies arrive on the path like any packet, but they aren't capacity the scheduler may hand
+    /// unique payload to. Counted, a burst of copies after an outage raised the link's rate, and so
+    /// its in-flight cap, exactly when it was least reliable.
+    pub fn on_ack_counted(&mut self, seqs: &[u32], counted: usize, now_ms: u64) {
         let arrived = seqs
             .iter()
             .rev()
@@ -51,7 +60,7 @@ impl Delivery {
             self.sample_start_ms = Some(now_ms);
             return;
         };
-        self.sample_packets += seqs.len();
+        self.sample_packets += counted;
         let elapsed_ms = now_ms.saturating_sub(start_ms);
         if elapsed_ms >= SAMPLE_MS {
             let pps = self.sample_packets as f64 * 1000.0 / elapsed_ms as f64;
@@ -82,6 +91,23 @@ impl Delivery {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn acked_copies_dont_raise_the_rate() {
+        let mut with_copies = Delivery::default();
+        let mut without = Delivery::default();
+        for i in 0..20u64 {
+            // 10 packets per 100 ms; with_copies also gets 40 acked copies in each ACK
+            with_copies.on_ack_counted(&[0; 50], 10, 1_000 + i * 100);
+            without.on_ack(&[0; 10], 1_000 + i * 100);
+        }
+        assert!(
+            (with_copies.pps() - without.pps()).abs() < 1.0,
+            "{} vs {}",
+            with_copies.pps(),
+            without.pps()
+        );
+    }
     use super::*;
 
     fn rate_after(ack_every: usize, gap_ms: u64, acks: u64) -> f64 {
