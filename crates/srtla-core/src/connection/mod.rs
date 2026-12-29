@@ -248,6 +248,7 @@ pub struct ConnectionTelemetry {
     pub sole_carrier_excluded: bool,
     pub sole_carrier_elections: u64,
     pub data_packets_queued_total: u64,
+    pub redundant_packets_total: u64,
     pub srtla_ack_entries_total: u64,
     pub last_srtla_ack_age_ms: Option<u64>,
     pub srtla_ack_epoch: u64,
@@ -473,6 +474,9 @@ pub struct SrtlaConnection {
     /// duplicate probes. SRT control traffic forwarded over the link is not
     /// counted. Monotonic for the life of this connection object.
     pub(crate) data_packets_queued_total: u64,
+    /// Copies of data packets queued on this link for redundancy
+    /// (see [`crate::config_snapshot::Redundancy`]).
+    pub(crate) redundant_packets_total: u64,
     /// Sequence entries in SRTLA ACKs that arrived on this link while it was
     /// registered. The receiver lists a sequence in an SRTLA ACK only on the
     /// link the packet arrived on, so these are arrival reports for this
@@ -608,6 +612,7 @@ impl SrtlaConnection {
             silence_pulls: 0,
             unacked_pulls: 0,
             data_packets_queued_total: 0,
+            redundant_packets_total: 0,
             srtla_ack_entries_total: 0,
             delivery: Delivery::default(),
             last_srtla_ack_ms: 0,
@@ -702,6 +707,7 @@ impl SrtlaConnection {
             sole_carrier_excluded: self.sole_carrier_excluded,
             sole_carrier_elections: self.sole_carrier_elections,
             data_packets_queued_total: self.data_packets_queued_total,
+            redundant_packets_total: self.redundant_packets_total,
             srtla_ack_entries_total: self.srtla_ack_entries_total,
             last_srtla_ack_age_ms: self.last_srtla_ack_age_ms(now_ms),
             srtla_ack_epoch: self.srtla_ack_epoch,
@@ -870,6 +876,33 @@ impl SrtlaConnection {
         let mut probe: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
         SrtData::set_retransmit(&mut probe);
         Some(self.queue_probe_packet(&probe, seq, send_time_ms))
+    }
+
+    /// Queue a redundant copy of a data packet that another link carries.
+    ///
+    /// Same path as a stall probe: the copy carries the R bit and goes into this
+    /// link's probe log, not its packet log, so a NAK still penalizes the link
+    /// that carried the unique copy and the SRTLA ACK for the copy is attributed
+    /// to this link. Returns `None` if this link may not carry priority traffic
+    /// now, else whether the batch needs a flush.
+    pub fn queue_redundant_packet(
+        &mut self,
+        pkt: &[u8],
+        seq: u32,
+        send_time_ms: u64,
+    ) -> Option<bool> {
+        if !self.is_eligible_for_priority_override(send_time_ms) {
+            return None;
+        }
+        let mut copy: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
+        SrtData::set_retransmit(&mut copy);
+        self.redundant_packets_total = self.redundant_packets_total.saturating_add(1);
+        Some(self.queue_probe_packet(&copy, seq, send_time_ms))
+    }
+
+    /// Copies of data packets queued on this link for redundancy.
+    pub fn redundant_packets_total(&self) -> u64 {
+        self.redundant_packets_total
     }
 
     /// Whether the event loop should keep the 15 ms batch/NAK flush timer armed.

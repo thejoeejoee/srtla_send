@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, O
 // here so the existing `crate::config::{ConfigSnapshot, STALL_*}` paths keep
 // resolving across the codebase.
 pub use srtla_core::config_snapshot::{
-    CONN_TIMEOUT_MS, CONN_TIMEOUT_MS_MAX, CONN_TIMEOUT_MS_MIN, ConfigSnapshot, STALL_ACK_STALE_MS,
-    STALL_MIN_IN_FLIGHT_PACKETS,
+    CONN_TIMEOUT_MS, CONN_TIMEOUT_MS_MAX, CONN_TIMEOUT_MS_MIN, ConfigSnapshot, Redundancy,
+    STALL_ACK_STALE_MS, STALL_MIN_IN_FLIGHT_PACKETS,
 };
 use srtla_core::mode::SchedulingMode;
 
@@ -25,6 +25,7 @@ pub enum ConfigChange {
     QualityEnabled(bool),
     StallDeselect(bool),
     ConnTimeoutMs(u64),
+    Redundancy(Redundancy),
 }
 
 /// Applied outcome of a [`ConfigChange`].
@@ -34,6 +35,7 @@ pub enum AppliedChange {
     QualityEnabled(bool),
     StallDeselect(bool),
     ConnTimeoutMs(u64),
+    Redundancy(Redundancy),
 }
 
 /// Dynamic configuration that can be modified at runtime.
@@ -46,6 +48,8 @@ pub struct DynamicConfig {
     stall_min_in_flight: Arc<AtomicI32>,
     stall_ack_stale_ms: Arc<AtomicU64>,
     conn_timeout_ms: Arc<AtomicU64>,
+    /// [`Redundancy`] as its `as_u8` value.
+    redundancy: Arc<AtomicU8>,
     /// Whole-bond re-home on a dead bond whose receiver hostname has moved.
     ///
     /// Deliberately absent from [`ConfigSnapshot`]: that snapshot is taken on
@@ -75,6 +79,7 @@ impl DynamicConfig {
             conn_timeout_ms: Arc::new(AtomicU64::new(CONN_TIMEOUT_MS)),
             rehome_on_failure: Arc::new(AtomicBool::new(true)),
             negotiated_latency_ms: Arc::new(AtomicU32::new(0)),
+            redundancy: Arc::new(AtomicU8::new(Redundancy::Off.as_u8())),
         }
     }
 
@@ -99,6 +104,7 @@ impl DynamicConfig {
             )),
             rehome_on_failure: Arc::new(AtomicBool::new(!no_rehome)),
             negotiated_latency_ms: Arc::new(AtomicU32::new(0)),
+            redundancy: Arc::new(AtomicU8::new(Redundancy::Off.as_u8())),
         }
     }
 
@@ -123,6 +129,7 @@ impl DynamicConfig {
             stall_ack_stale_ms: self.stall_ack_stale_ms.load(Ordering::Relaxed),
             conn_timeout_ms: self.conn_timeout_ms.load(Ordering::Relaxed),
             negotiated_latency_ms: self.negotiated_latency_ms.load(Ordering::Relaxed),
+            redundancy: Redundancy::from_u8(self.redundancy.load(Ordering::Relaxed)),
         }
     }
 
@@ -166,6 +173,10 @@ impl DynamicConfig {
             ConfigChange::ConnTimeoutMs(ms) => {
                 let applied = self.set_conn_timeout_ms(ms);
                 AppliedChange::ConnTimeoutMs(applied)
+            }
+            ConfigChange::Redundancy(r) => {
+                self.redundancy.store(r.as_u8(), Ordering::Relaxed);
+                AppliedChange::Redundancy(r)
             }
         }
     }

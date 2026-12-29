@@ -121,6 +121,13 @@ struct Cli {
     #[arg(long = "no-rehome")]
     no_rehome: bool,
 
+    /// Which data packets also go on a second link (the best eligible one other
+    /// than the link carrying the original), as a copy the receiver's SRT drops:
+    /// `off`, `retransmits` (SRT retransmits) or `critical` (retransmits and the
+    /// keyframe critical window). Changeable at run time with `set_redundancy`.
+    #[arg(long = "redundancy", default_value = "off", value_parser = parse_redundancy)]
+    redundancy: config::Redundancy,
+
     /// UDP bind address for the keyframe priority sidecar. The encoder
     /// front-end sends 5-byte datagrams here to open a critical routing
     /// window. Unauthenticated same-device IPC: bind loopback. Omit to
@@ -229,6 +236,7 @@ async fn run() -> Result<()> {
         args.conn_timeout_ms,
         args.no_rehome,
     );
+    config.apply_change(config::ConfigChange::Redundancy(args.redundancy));
 
     // Create shared stats for telemetry export
     let shared_stats = stats::SharedStats::new();
@@ -297,6 +305,10 @@ async fn run() -> Result<()> {
     )
     .await
     .context("srtla_send failed")
+}
+
+fn parse_redundancy(s: &str) -> Result<config::Redundancy, String> {
+    config::Redundancy::parse(s).ok_or_else(|| format!("{s:?}: off, retransmits or critical"))
 }
 
 #[cfg(test)]
