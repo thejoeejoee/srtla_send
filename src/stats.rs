@@ -199,6 +199,10 @@ pub struct LinkStats {
     /// duplicate probes; forwarded SRT control is not counted). Monotonic for
     /// the life of this connection object.
     pub data_packets_queued_total: u64,
+    /// Copies of data packets this link carried for redundancy (`--redundancy`,
+    /// `set_redundancy`), also counted in `data_packets_queued_total`. Monotonic
+    /// for the life of this connection object.
+    pub redundant_packets_total: u64,
     /// Sequence entries in SRTLA ACKs that arrived on this link while it was
     /// registered, each entry counted. Monotonic for the life of this
     /// connection object.
@@ -408,6 +412,7 @@ impl SharedStats {
                 in_flight_cap_packets: conn.in_flight_cap() as u32,
                 in_flight_cap_active: conn.is_over_in_flight_cap(),
                 data_packets_queued_total: t.data_packets_queued_total,
+                redundant_packets_total: t.redundant_packets_total,
                 srtla_ack_entries_total: t.srtla_ack_entries_total,
                 last_srtla_ack_age_ms: t.last_srtla_ack_age_ms,
                 srtla_ack_epoch: t.srtla_ack_epoch,

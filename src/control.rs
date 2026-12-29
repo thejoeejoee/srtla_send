@@ -32,7 +32,7 @@ use srtla_core::priority::CriticalWindow;
 #[cfg(unix)]
 use tokio::sync::mpsc;
 
-use crate::config::{AppliedChange, ConfigChange, DynamicConfig};
+use crate::config::{AppliedChange, ConfigChange, DynamicConfig, Redundancy};
 use crate::stats::SharedStats;
 #[cfg(unix)]
 use crate::subscriptions::SubscriptionHub;
@@ -385,6 +385,25 @@ fn handle_method(
             Ok(json!({ "ms": applied }))
         }
 
+        "set_redundancy" => {
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ErrorObject::new(INVALID_PARAMS, "expected params.mode: string"))?;
+            let r = Redundancy::parse(mode).ok_or_else(|| {
+                ErrorObject::new(
+                    INVALID_PARAMS,
+                    format!("unknown redundancy {mode:?}: off, retransmits or critical"),
+                )
+            })?;
+            let AppliedChange::Redundancy(applied) =
+                config.apply_change(ConfigChange::Redundancy(r))
+            else {
+                unreachable!()
+            };
+            Ok(json!({ "mode": applied.to_string() }))
+        }
+
         "get_status" => {
             let snap = config.snapshot();
             let (windows_received, malformed, clamped) = critical_window
@@ -403,6 +422,7 @@ fn handle_method(
                 "stall_min_in_flight": snap.stall_min_in_flight,
                 "stall_ack_stale_ms": snap.stall_ack_stale_ms,
                 "conn_timeout_ms": snap.conn_timeout_ms,
+                "redundancy": snap.redundancy.to_string(),
                 "critical_windows_received": windows_received,
                 "critical_malformed_datagrams": malformed,
                 "critical_clamped_windows": clamped,
@@ -474,6 +494,37 @@ mod tests {
         assert_eq!(v["result"]["mode"], "classic");
         assert_eq!(v["id"], 1);
         assert_eq!(config.mode(), SchedulingMode::Classic);
+    }
+
+    #[test]
+    fn set_redundancy_switches_at_run_time() {
+        let config = DynamicConfig::new();
+        assert_eq!(config.snapshot().redundancy, Redundancy::Off);
+        let req =
+            r#"{"jsonrpc":"2.0","id":1,"method":"set_redundancy","params":{"mode":"critical"}}"#;
+        let v: Value =
+            serde_json::from_str(&dispatch(&config, None, None, req).unwrap().to_json()).unwrap();
+        assert_eq!(v["result"]["mode"], "critical");
+        assert_eq!(config.snapshot().redundancy, Redundancy::Critical);
+
+        let req = r#"{"jsonrpc":"2.0","id":2,"method":"get_status"}"#;
+        let v: Value =
+            serde_json::from_str(&dispatch(&config, None, None, req).unwrap().to_json()).unwrap();
+        assert_eq!(v["result"]["redundancy"], "critical");
+
+        for bad in [r#"{"mode":"always"}"#, r#"{}"#] {
+            let req =
+                format!(r#"{{"jsonrpc":"2.0","id":3,"method":"set_redundancy","params":{bad}}}"#);
+            let v: Value =
+                serde_json::from_str(&dispatch(&config, None, None, &req).unwrap().to_json())
+                    .unwrap();
+            assert_eq!(v["error"]["code"], INVALID_PARAMS, "{bad}");
+        }
+        assert_eq!(
+            config.snapshot().redundancy,
+            Redundancy::Critical,
+            "unchanged by a bad request"
+        );
     }
 
     #[test]

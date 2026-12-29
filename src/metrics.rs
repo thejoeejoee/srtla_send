@@ -206,6 +206,26 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
 
     writeln!(
         out,
+        "# HELP srtla_send_link_redundant_packets_total Copies of data packets the link carried \
+         for redundancy"
+    )
+    .ok();
+    writeln!(
+        out,
+        "# TYPE srtla_send_link_redundant_packets_total counter"
+    )
+    .ok();
+    for link in &snap.links {
+        writeln!(
+            out,
+            r#"srtla_send_link_redundant_packets_total{{ip="{}"}} {}"#,
+            link.ip, link.redundant_packets_total
+        )
+        .ok();
+    }
+
+    writeln!(
+        out,
         "# HELP srtla_send_link_srtla_ack_entries_total SRTLA ACK sequence entries that arrived \
          on the link"
     )
