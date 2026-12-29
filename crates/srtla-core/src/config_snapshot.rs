@@ -222,6 +222,76 @@ pub const CONN_TIMEOUT_MS: u64 = srtla_protocol::CONN_TIMEOUT * 1000;
 pub const CONN_TIMEOUT_MS_MIN: u64 = 1_000;
 pub const CONN_TIMEOUT_MS_MAX: u64 = 60_000;
 
+/// Which data packets the sender also sends on a second link. The copy carries
+/// the same SRT sequence number, so the receiver's SRT keeps whichever arrives
+/// first and drops the other; an SRTLA receiver forwards repeated data packets
+/// unchanged (SRTLA2 DATA-02), so nothing on the receiving side changes.
+///
+/// At a short SRT latency the loss that reaches the picture is a retransmit
+/// that is lost again: a second round no longer fits. A keyframe lost on one
+/// link spoils the picture until the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Redundancy {
+    /// No copies (default).
+    #[default]
+    Off,
+    /// Copy SRT retransmits (R bit).
+    Retransmits,
+    /// Copy retransmits and the packets of the keyframe critical window.
+    Critical,
+}
+
+impl Redundancy {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Redundancy::Off => 0,
+            Redundancy::Retransmits => 1,
+            Redundancy::Critical => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Redundancy::Retransmits,
+            2 => Redundancy::Critical,
+            _ => Redundancy::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Redundancy::Off => "off",
+            Redundancy::Retransmits => "retransmits",
+            Redundancy::Critical => "critical",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Redundancy::Off),
+            "retransmits" => Some(Redundancy::Retransmits),
+            "critical" => Some(Redundancy::Critical),
+            _ => None,
+        }
+    }
+
+    /// Whether a data packet gets a copy on a second link.
+    #[inline]
+    pub fn duplicates(self, retransmit: bool, critical: bool) -> bool {
+        match self {
+            Redundancy::Off => false,
+            Redundancy::Retransmits => retransmit,
+            Redundancy::Critical => retransmit || critical,
+        }
+    }
+}
+
+impl std::fmt::Display for Redundancy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Snapshot of configuration for efficient hot-path access.
 /// Call `DynamicConfig::snapshot()` once per select iteration to avoid
 /// multiple atomic loads per packet in the hot path.
@@ -249,6 +319,8 @@ pub struct ConfigSnapshot {
     /// that runs without TSBPD), in which case consumers fall back to
     /// estimating a budget from their own RTT samples.
     pub negotiated_latency_ms: u32,
+    /// Which data packets also go on a second link (default off).
+    pub redundancy: Redundancy,
 }
 
 impl Default for ConfigSnapshot {
@@ -261,6 +333,7 @@ impl Default for ConfigSnapshot {
             stall_ack_stale_ms: STALL_ACK_STALE_MS,
             conn_timeout_ms: CONN_TIMEOUT_MS,
             negotiated_latency_ms: 0,
+            redundancy: Redundancy::Off,
         }
     }
 }
@@ -271,5 +344,46 @@ impl ConfigSnapshot {
     #[inline]
     pub fn effective_quality_enabled(&self) -> bool {
         self.quality_enabled && !self.mode.is_classic()
+    }
+}
+
+#[cfg(test)]
+mod redundancy_tests {
+    use super::Redundancy;
+
+    #[test]
+    fn which_packets_get_a_copy() {
+        // (mode, retransmit, critical) -> copy
+        for (mode, cases) in [
+            (Redundancy::Off, [false, false, false, false]),
+            (Redundancy::Retransmits, [false, false, true, true]),
+            (Redundancy::Critical, [false, true, true, true]),
+        ] {
+            for (i, (retransmit, critical)) in
+                [(false, false), (false, true), (true, false), (true, true)]
+                    .into_iter()
+                    .enumerate()
+            {
+                assert_eq!(
+                    mode.duplicates(retransmit, critical),
+                    cases[i],
+                    "{mode}: retransmit {retransmit}, critical {critical}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips() {
+        for r in [
+            Redundancy::Off,
+            Redundancy::Retransmits,
+            Redundancy::Critical,
+        ] {
+            assert_eq!(Redundancy::from_u8(r.as_u8()), r);
+            assert_eq!(Redundancy::parse(r.as_str()), Some(r));
+        }
+        assert_eq!(Redundancy::parse("always"), None);
+        assert_eq!(Redundancy::from_u8(99), Redundancy::Off);
     }
 }

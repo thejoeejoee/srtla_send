@@ -384,6 +384,42 @@ mod tests {
     }
 
     #[test]
+    fn a_redundant_copy_is_a_probe_with_the_retransmit_bit() {
+        // The copy must be told apart from payload: SRT sees it as a
+        // retransmit (R bit), and this link doesn't owe it (not in-flight),
+        // while its own SRTLA ACK still proves the link.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(create_test_connection());
+        let t0 = now_ms();
+        let mut pkt = [0u8; 100];
+        pkt[..4].copy_from_slice(&42u32.to_be_bytes());
+
+        assert_eq!(conn.queue_redundant_packet(&pkt, 42, t0), Some(false));
+        assert_eq!(conn.redundant_packets_total(), 1);
+        assert_eq!(conn.in_flight_packets, 0);
+
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        conn.flush_batch(t0, |d| {
+            sent.extend(d.iter().map(|p| p.to_vec()));
+            Ok::<usize, ()>(d.len())
+        })
+        .unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(srtla_protocol::SrtData::is_retransmit(&sent[0]));
+        assert_eq!(srtla_protocol::SrtData::sequence_number(&sent[0]), Some(42));
+        assert!(conn.handle_srtla_ack_specific(42, false, t0 + 30));
+    }
+
+    #[test]
+    fn a_link_that_may_not_carry_gets_no_redundant_copy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(create_test_connection());
+        conn.connected = false;
+        assert_eq!(conn.queue_redundant_packet(&[0u8; 100], 7, now_ms()), None);
+        assert_eq!(conn.redundant_packets_total(), 0);
+    }
+
+    #[test]
     fn a_probe_ack_does_not_grow_the_congestion_window() {
         // A probe proves the path delivers; it is not payload. Letting its ACK
         // grow the window would inflate the very score that makes a held-out

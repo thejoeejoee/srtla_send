@@ -588,6 +588,26 @@ pub fn handle_srt_datagram(
                 packet_time_ms,
             );
         }
+        if let Some(seq) = seq
+            && let Some(other) = redundant_target(
+                connections,
+                sel_idx,
+                config_snap,
+                resent.is_some(),
+                critical_window.is_critical_now(packet_time_ms),
+                packet_time_ms,
+            )
+        {
+            send_redundant_copy(
+                other,
+                pkt,
+                seq,
+                connections,
+                conn_io,
+                seq_tracker,
+                packet_time_ms,
+            );
+        }
     } else if let Some(event) = no_link_log.on_dropped(packet_time_ms) {
         log_event(event, src);
     }
@@ -672,6 +692,55 @@ pub fn forward_via_connection(
             let conn = &mut connections[sel_idx];
             flush_connection(conn, io, seq_tracker, "batch flush", packet_time_ms);
         }
+    }
+}
+
+/// The link that gets a redundant copy of a data packet routed to `sel_idx`, if
+/// any: only for the packets the configured [`Redundancy`] covers, and only the
+/// best link other than `sel_idx` that may carry priority traffic now (the same
+/// choice as for a resend). `None` with a single usable link.
+///
+/// [`Redundancy`]: srtla_core::config_snapshot::Redundancy
+pub(crate) fn redundant_target(
+    connections: &[SrtlaConnection],
+    sel_idx: usize,
+    config_snap: &ConfigSnapshot,
+    retransmit: bool,
+    critical: bool,
+    now_ms: u64,
+) -> Option<usize> {
+    if !config_snap.redundancy.duplicates(retransmit, critical) {
+        return None;
+    }
+    srtla_core::priority::select_resend_idx(connections, sel_idx, now_ms)
+}
+
+/// Queue a redundant copy on `idx` (see
+/// [`SrtlaConnection::queue_redundant_packet`]) and flush its batch if full.
+fn send_redundant_copy(
+    idx: usize,
+    pkt: &[u8],
+    seq: u32,
+    connections: &mut [SrtlaConnection],
+    conn_io: &ConnIoMap,
+    seq_tracker: &mut SequenceTracker,
+    packet_time_ms: u64,
+) {
+    let Some(conn) = connections.get_mut(idx) else {
+        return;
+    };
+    let Some(needs_flush) = conn.queue_redundant_packet(pkt, seq, packet_time_ms) else {
+        return;
+    };
+    trace!("{}: sending redundant copy (seq {})", conn.label, seq);
+    if needs_flush && let Some(io) = conn_io.get(&conn.conn_id) {
+        flush_connection(
+            conn,
+            io,
+            seq_tracker,
+            "redundant batch flush",
+            packet_time_ms,
+        );
     }
 }
 
@@ -791,6 +860,52 @@ pub(crate) fn flush_all_batches_at(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn redundant_target_follows_the_mode_and_needs_a_second_link() {
+        use srtla_core::config_snapshot::Redundancy;
+        let conns = crate::test_helpers::create_test_connections(2).await;
+        let now = srtla_core::utils::now_ms();
+        let snap = |r| ConfigSnapshot {
+            redundancy: r,
+            ..ConfigSnapshot::default()
+        };
+
+        assert_eq!(
+            redundant_target(&conns, 0, &snap(Redundancy::Off), true, true, now),
+            None
+        );
+        assert_eq!(
+            redundant_target(&conns, 0, &snap(Redundancy::Retransmits), true, false, now),
+            Some(1)
+        );
+        assert_eq!(
+            redundant_target(&conns, 1, &snap(Redundancy::Retransmits), true, false, now),
+            Some(0),
+            "never the link that carries the original"
+        );
+        assert_eq!(
+            redundant_target(&conns, 0, &snap(Redundancy::Retransmits), false, true, now),
+            None,
+            "a keyframe packet only in critical mode"
+        );
+        assert_eq!(
+            redundant_target(&conns, 0, &snap(Redundancy::Critical), false, true, now),
+            Some(1)
+        );
+        assert_eq!(
+            redundant_target(&conns, 0, &snap(Redundancy::Critical), false, false, now),
+            None,
+            "ordinary packets get no copy"
+        );
+
+        let one = crate::test_helpers::create_test_connections(1).await;
+        assert_eq!(
+            redundant_target(&one, 0, &snap(Redundancy::Critical), true, true, now),
+            None,
+            "a single link has nowhere to put a copy"
+        );
+    }
     use std::net::{IpAddr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
 
